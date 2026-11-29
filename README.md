@@ -1,4 +1,6 @@
-How to use 
+**How to use**
+Minmum requirement 64RAM or more and use lower context in lower memory .
+
 
 Step 1- - Download the repo
 Step 2- -  chmod +x setup-inkling-mini-locally/setup.sh
