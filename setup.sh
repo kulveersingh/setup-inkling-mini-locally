@@ -21,6 +21,7 @@ print_usage() {
 Usage: $(basename "$0") [OPTIONS] [CONTEXT] [COMPACT_PCT] [HF_REPO] [PROJECT_DIR]
 
 Launch vLLM + JSON-repair proxy (${PROXY_SCRIPT}) + Claude Code on Linux or macOS.
+Includes automatic hardware capability validation before model startup.
 All positional arguments can be passed in any order.
 
 Defaults (when omitted):
@@ -54,6 +55,136 @@ Examples:
   $(basename "$0") 512k 70 /path/to/project
       Launch in /path/to/project with 512k context and 70% auto-compaction.
 USAGE
+}
+
+check_hardware_compatibility() {
+  local target_model="$1"
+  local target_ctx="$2"
+  local os_type arch_type
+  os_type="$(uname -s)"
+  arch_type="$(uname -m)"
+
+  echo "=================================================================="
+  echo " Platform & Hardware Capability Check"
+  echo "=================================================================="
+
+  local total_ram_gb=0
+  local gpu_name="None detected"
+  local gpu_vram_gb=0
+  local is_unified_mem=0
+  local backend_status="UNKNOWN"
+  local verdict="PASS"
+  local notes=()
+
+  if [[ "$os_type" == "Linux" ]]; then
+    total_ram_gb="$(awk '/MemTotal/ {printf "%.0f", $2/1024/1024}' /proc/meminfo)"
+    if command -v nvidia-smi >/dev/null 2>&1; then
+      gpu_name="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || echo "NVIDIA GPU")"
+      local raw_vram_mib
+      raw_vram_mib="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 || echo "0")"
+      if [[ "$raw_vram_mib" =~ ^[0-9]+$ ]] && (( raw_vram_mib > 0 )); then
+        gpu_vram_gb=$(( (raw_vram_mib + 512) / 1024 ))
+      else
+        # Unified memory SoCs (e.g., NVIDIA GB10 / DGX Spark) report [N/A] in memory.total
+        gpu_vram_gb="$total_ram_gb"
+        is_unified_mem=1
+      fi
+      backend_status="CUDA GPU (vLLM NVFP4 + DSpark supported)"
+    else
+      backend_status="CPU-only Linux (no NVIDIA GPU detected)"
+      verdict="FAIL"
+      notes+=("vLLM GPU container requires an NVIDIA GPU with CUDA drivers.")
+    fi
+  elif [[ "$os_type" == "Darwin" ]]; then
+    local raw_bytes
+    raw_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+    total_ram_gb=$(( raw_bytes / 1024 / 1024 / 1024 ))
+    gpu_name="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Apple Silicon / Mac")"
+    if [[ "$arch_type" == "arm64" ]]; then
+      gpu_vram_gb="$total_ram_gb"
+      is_unified_mem=1
+      backend_status="Apple Silicon Metal (Docker Linux vLLM lacks Metal GPU pass-through; use Ollama/MLX natively)"
+      verdict="WARN"
+      notes+=("Docker Desktop on macOS cannot pass Metal GPUs to Linux vLLM containers.")
+      notes+=("Inkling 2 Mini runs natively on Apple Silicon >=32GB via Ollama or MLX.")
+    else
+      backend_status="Intel Mac (unsupported for GPU vLLM)"
+      verdict="FAIL"
+      notes+=("Intel Macs lack NVIDIA CUDA and Apple Silicon unified memory.")
+    fi
+  else
+    backend_status="Unsupported OS (${os_type})"
+    verdict="FAIL"
+    notes+=("Only Linux and macOS are supported.")
+  fi
+
+  # Estimate model weight + 48-pass FP8 KV cache memory footprint
+  local weights_gb=20
+  local min_rec_gb=32
+  if [[ "${target_model,,}" == *"inkling-2-small"* ]]; then
+    weights_gb=394
+    min_rec_gb=500
+  elif [[ "${target_model,,}" == *"inkling-2-mini"* ]] || [[ "${target_model,,}" == *"inkling"* ]]; then
+    weights_gb=20
+    min_rec_gb=32
+  fi
+
+  # FP8 KV cache scales ~7.4 GB per 262,144 tokens across 48 looped layer passes
+  local kv_gb
+  kv_gb="$(awk -v ctx="$target_ctx" 'BEGIN { printf "%.1f", (ctx / 262144.0) * 7.5 }')"
+  local est_total_gb
+  est_total_gb="$(awk -v w="$weights_gb" -v kv="$kv_gb" 'BEGIN { printf "%.1f", w + kv + 3.0 }')"
+
+  mkdir -p "$HF_CACHE_DIR"
+  local free_disk_gb
+  free_disk_gb="$(df -BG "$HF_CACHE_DIR" | awk 'NR==2 {gsub("G","",$4); print $4}')"
+
+  echo "  OS / Arch       : ${os_type} (${arch_type})"
+  echo "  Compute Device  : ${gpu_name}"
+  if (( is_unified_mem == 1 )); then
+    echo "  Unified Memory  : ${gpu_vram_gb} GB total"
+  else
+    echo "  GPU VRAM / RAM  : ${gpu_vram_gb} GB VRAM / ${total_ram_gb} GB System RAM"
+  fi
+  echo "  Runtime Path    : ${backend_status}"
+  echo "  Target Model    : ${target_model} (ctx=${target_ctx})"
+  echo "  Est. Memory     : ~${est_total_gb} GB (Weights ~${weights_gb} GB + FP8 KV ~${kv_gb} GB + overhead)"
+  echo "  Cache Disk Free : ${free_disk_gb} GB at ${HF_CACHE_DIR}"
+
+  if (( free_disk_gb < 45 )); then
+    verdict="WARN"
+    notes+=("Low disk space (${free_disk_gb} GB free) at ${HF_CACHE_DIR}; ~40 GB recommended for image + weights.")
+  fi
+
+  if [[ "$verdict" != "FAIL" ]]; then
+    local fits_mem
+    fits_mem="$(awk -v avail="$gpu_vram_gb" -v req="$est_total_gb" 'BEGIN { print (avail >= req) ? 1 : 0 }')"
+    if (( gpu_vram_gb < min_rec_gb )) || (( fits_mem == 0 )); then
+      verdict="FAIL"
+      notes+=("Insufficient memory: ${gpu_vram_gb} GB available, but ${target_model} @ ctx=${target_ctx} needs ~${est_total_gb} GB (${min_rec_gb} GB+ recommended).")
+    elif (( target_ctx > 262144 )) && (( gpu_vram_gb <= 128 )); then
+      [[ "$verdict" == "PASS" ]] && verdict="WARN"
+      notes+=("Context ${target_ctx} exceeds the 262,144 DGX Spark/GB10 recipe ceiling; watch KV cache pressure.")
+    fi
+  fi
+
+  echo "------------------------------------------------------------------"
+  echo "  COMPATIBILITY   : ${verdict}"
+  for n in "${notes[@]}"; do
+    echo "  -> ${n}"
+  done
+  echo "=================================================================="
+
+  if [[ "$verdict" == "FAIL" ]]; then
+    echo "ERROR: Hardware check failed for ${target_model} at context ${target_ctx}." >&2
+    exit 1
+  elif [[ "$verdict" == "WARN" ]] && [[ -t 0 ]]; then
+    read -r -p "Proceed despite warning? [y/N]: " CONT_ANS
+    if [[ ! "${CONT_ANS,,}" =~ ^y(es)?$ ]]; then
+      echo "Aborted by user."
+      exit 1
+    fi
+  fi
 }
 
 ensure_ollama() {
@@ -562,6 +693,9 @@ if [[ -z "$MODEL_ID" ]]; then
   fi
 fi
 
+# Run platform & hardware compatibility check before downloading/starting containers
+check_hardware_compatibility "$MODEL_ID" "$MAX_MODEL_LEN"
+
 ensure_ollama
 ensure_docker
 
@@ -667,4 +801,3 @@ export API_TIMEOUT_MS=1800000
 exec claude --model "$MODEL_ID" --dangerously-skip-permissions
 EOF
 chmod +x ~/start-vllm-inkling.sh
-~/start-vllm-inkling.sh --help
